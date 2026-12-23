@@ -45,6 +45,28 @@ const DEFAULT_JSON_CONTENT_TYPES = Object.freeze(['application/json']);
 const FASTIFY_JSON_SUFFIX_TYPE = /^application\/[^\s/;]+\+json\s*(?:;|$)/i;
 const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 262144;
 
+// Settings of the packages that ignore names they do not know. A misspelled name there would leave
+// a weaker setting in place without a word, so it is refused here.
+const HEADER_OPTIONS = new Set([
+  'hsts', 'contentTypeOptions', 'referrerPolicy', 'permissionsPolicy', 'allowWildcardPermissions',
+  'crossOriginOpenerPolicy', 'crossOriginResourcePolicy', 'crossOriginEmbedderPolicy', 'allowUnsafeNone',
+  'frameOptions', 'csp'
+]);
+const HSTS_OPTIONS = new Set(['maxAge', 'includeSubDomains', 'preload']);
+const CSRF_OPTIONS = new Set([
+  'secrets', 'secret', 'getSessionId', 'origin', 'originCheck', 'fetchMetadata', 'cookie', 'header',
+  'bodyField', 'tokenTtlMs', 'clockSkewMs', 'mask', 'extractToken', 'crypto'
+]);
+const CSRF_COOKIE_OPTIONS = new Set(['name', 'path', 'secure', 'httpOnly', 'sameSite', 'maxAge', 'domain']);
+const URL_OPTIONS = new Set([
+  'allowedSchemes', 'allowUserinfo', 'allowedPorts', 'hostPolicy', 'dns', 'checkRebinding', 'rebindDelayMs',
+  'maxInputLength', 'idna', 'denyCidrs', 'allowCidrs', 'maxRedirects', 'fetch'
+]);
+const URL_HOST_OPTIONS = new Set(['allow', 'deny', 'allowPublicSuffix']);
+const PATH_OPTIONS = new Set([
+  'noSymlinks', 'allowSymlinksInsideRoot', 'caseInsensitive', 'mustExist', 'decodeCheck', 'maxPathLength'
+]);
+
 function hasOwn(object, key) {
   return Object.prototype.hasOwnProperty.call(object, key);
 }
@@ -165,6 +187,8 @@ function buildHeaderFeature(input) {
   const source = input === undefined || input === true ? {} : requireOptionsObject(input, 'header options');
   if (source.enabled === false) return { enabled: false, record: null };
   const headerOptions = copyExcept(source, new Set(['enabled']));
+  assertOnlyKeys(headerOptions, HEADER_OPTIONS, 'header options');
+  assertOnlyKeys(headerOptions.hsts, HSTS_OPTIONS, 'header options hsts');
   return {
     enabled: true,
     record: buildSecurityHeaders(headerOptions)
@@ -188,6 +212,8 @@ function buildCsrfFeature(input) {
   const source = requireOptionsObject(input, 'csrf options');
   if (source.enabled === false) return { enabled: false, shield: null };
   const shieldOptions = copyExcept(source, new Set(['enabled']));
+  assertOnlyKeys(shieldOptions, CSRF_OPTIONS, 'csrf options');
+  assertOnlyKeys(shieldOptions.cookie, CSRF_COOKIE_OPTIONS, 'csrf options cookie');
   if (shieldOptions.crypto === undefined) shieldOptions.crypto = nodeCrypto;
   return {
     enabled: true,
@@ -199,6 +225,10 @@ function buildUrlFeature(input) {
   if (input === false) return { enabled: false, guard: null, safeFetch: null };
   const source = requireOptionsObject(input, 'urlGuard options');
   const guardInput = copyExcept(source, new Set(['enabled']));
+  assertOnlyKeys(guardInput, URL_OPTIONS, 'urlGuard options');
+  assertOnlyKeys(guardInput.hostPolicy, URL_HOST_OPTIONS, 'urlGuard options hostPolicy');
+  // urlguard itself takes a resolver function or false. true asks for the one Node.js provides.
+  if (guardInput.dns === true) guardInput.dns = nodeResolve;
   const guard = createGuard(guardInput);
   const fetchOptions = { ...guardInput };
   if (!hasOwn(guardInput, 'dns')) fetchOptions.dns = nodeResolve;
@@ -361,6 +391,30 @@ function writeSecurityError(response, error) {
   });
 }
 
+// The checks have passed and the app itself threw. That is not a rejected request, and calling next
+// again could run the app a second time.
+async function handleAppError(error, request, response, next, behavior) {
+  if (behavior && typeof behavior.onError === 'function') {
+    await behavior.onError(error, request, response, next);
+    return 'error';
+  }
+  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
+  const written = writeJsonResponse(response, status, {
+    error: { code: 'ERR_APPSEC_APP_FAILED', message: publicErrorMessage(status) }
+  });
+  if (!written && !responseEnded(response) && typeof response.destroy === 'function') response.destroy();
+  return 'error';
+}
+
+async function continueToApp(request, response, next, behavior) {
+  try {
+    if (typeof next === 'function') next();
+    return 'next';
+  } catch (error) {
+    return handleAppError(error, request, response, next, behavior);
+  }
+}
+
 async function handleMiddlewareError(error, request, response, next, behavior) {
   if (behavior && typeof behavior.onError === 'function') {
     await behavior.onError(error, request, response, next);
@@ -454,11 +508,16 @@ function contentTypeMatches(value, feature) {
   return feature.allowJsonSuffix && mediaType.startsWith('application/') && mediaType.endsWith('+json');
 }
 
+function isRawBody(body) {
+  return typeof body === 'string' || body instanceof Uint8Array || body instanceof ArrayBuffer;
+}
+
 function shouldParseJson(request, feature) {
   if (!feature.enabled || !feature.cage) return false;
   const method = String(request.method || 'GET').toUpperCase();
   if (!feature.methods.has(method)) return false;
-  if (request.body !== undefined) return true;
+  // Text or bytes that another reader left here are JSON only if the request says so.
+  if (request.body !== undefined && !isRawBody(request.body)) return true;
   return contentTypeMatches(request.headers && request.headers['content-type'], feature);
 }
 
@@ -658,12 +717,10 @@ function createSecurityMiddleware(options) {
       if (cookies.enabled) applyCookieGuard(request, cookies);
       await applyJsonBodyGuard(request, json);
       if (csrf.enabled) await invokeCsrfMiddleware(csrf.shield, request, response);
-
-      if (typeof next === 'function') next();
-      return 'next';
     } catch (error) {
       return handleMiddlewareError(error, request, response, next, behavior);
     }
+    return continueToApp(request, response, next, behavior);
   }
 
   Object.defineProperty(securityMiddleware, 'appsec', {
@@ -681,6 +738,7 @@ function createPathGuard(rootDir, options) {
   const source = requireOptionsObject(options, 'path guard options');
   const filenameOptions = source.filename === undefined ? undefined : requireOptionsObject(source.filename, 'filename options');
   const cageOptions = copyExcept(source, new Set(['filename']));
+  assertOnlyKeys(cageOptions, PATH_OPTIONS, 'path guard options');
   const cage = createCage(rootDir, cageOptions);
   return Object.freeze({
     root: cage.root,
@@ -784,11 +842,10 @@ function createJwtAuthMiddleware(options) {
       }
       const payload = verifyJwt(token, key, verifyOptions);
       attachRequestValue(request, attachAs, payload);
-      if (typeof next === 'function') next();
-      return 'next';
     } catch (error) {
       return handleMiddlewareError(error, request, response, next, behavior);
     }
+    return continueToApp(request, response, next, behavior);
   };
 }
 
@@ -810,9 +867,10 @@ function createWebhookMiddleware(options) {
   ]);
   const verifierOptions = copyExcept(source, control);
   const verifier = createVerifier(verifierOptions);
-  const maxBodyBytes = Number.isInteger(source.maxBodyBytes) && source.maxBodyBytes > 0
-    ? source.maxBodyBytes
-    : DEFAULT_WEBHOOK_MAX_BODY_BYTES;
+  if (source.maxBodyBytes !== undefined && !(Number.isInteger(source.maxBodyBytes) && source.maxBodyBytes > 0)) {
+    throw appsecError('ERR_APPSEC_INVALID_OPTIONS', 'webhook maxBodyBytes must be a positive integer', 500);
+  }
+  const maxBodyBytes = source.maxBodyBytes === undefined ? DEFAULT_WEBHOOK_MAX_BODY_BYTES : source.maxBodyBytes;
   const attachAs = typeof source.attachAs === 'string' && source.attachAs.length > 0 ? source.attachAs : 'webhook';
   const rawBodyProperty = typeof source.rawBodyProperty === 'string' && source.rawBodyProperty.length > 0
     ? source.rawBodyProperty
@@ -825,6 +883,7 @@ function createWebhookMiddleware(options) {
       const existingRaw = request[rawBodyProperty];
       if (Buffer.isBuffer(existingRaw)) raw = existingRaw;
       else if (typeof existingRaw === 'string') raw = Buffer.from(existingRaw, 'utf8');
+      else if (existingRaw instanceof Uint8Array) raw = Buffer.from(existingRaw);
       else if (Buffer.isBuffer(request.body)) raw = request.body;
       else if (typeof request.body === 'string') raw = Buffer.from(request.body, 'utf8');
       else if (request.body !== undefined) {
@@ -837,22 +896,21 @@ function createWebhookMiddleware(options) {
         }
         raw = await readRequestBody(request, maxBodyBytes);
       }
-      attachRequestValue(request, rawBodyProperty, raw);
+      if (isRawBody(existingRaw) && existingRaw !== raw) request[rawBodyProperty] = raw;
+      else attachRequestValue(request, rawBodyProperty, raw);
       const verified = await verifier.verifyAsync(provider, raw, request.headers || {});
       attachRequestValue(request, attachAs, verified);
-      if (typeof next === 'function') next();
-      return 'next';
     } catch (error) {
       return handleMiddlewareError(error, request, response, next, behavior);
     }
+    return continueToApp(request, response, next, behavior);
   };
 }
 
 function appendFrameworkSetCookie(target, serialized, rawResponse) {
-  if (target && typeof target.getHeader === 'function' && typeof target.header === 'function') {
-    const existing = target.getHeader('Set-Cookie');
-    if (existing === undefined || existing === null) target.header('Set-Cookie', serialized);
-    else target.header('Set-Cookie', Array.isArray(existing) ? existing.concat(serialized) : [String(existing), serialized]);
+  if (target && typeof target.header === 'function') {
+    // Fastify adds to Set-Cookie. It does not replace the cookies that are already there.
+    target.header('Set-Cookie', serialized);
     return;
   }
   appendResponseHeader(rawResponse || target, 'Set-Cookie', serialized);
@@ -877,6 +935,8 @@ function registerFastifyJsonParser(fastify, jsonInput) {
     try {
       done(null, feature.cage.parseBytes(body));
     } catch (error) {
+      // Fastify answers 500 to an error without a status.
+      if (error && error.statusCode === undefined) error.statusCode = errorStatus(error);
       done(error);
     }
   }
@@ -916,6 +976,13 @@ function fastifyAppsecPlugin(fastify, options, done) {
         if (rawRequest.rawBody !== undefined) request.rawBody = rawRequest.rawBody;
         if (rawRequest.secureCookies !== undefined) request.secureCookies = rawRequest.secureCookies;
         if (rawRequest.csrfToken !== undefined) request.csrfToken = rawRequest.csrfToken;
+        // Fastify writes its own headers last, so a cookie left on the raw response would be lost
+        // as soon as a route sets another one.
+        const earlyCookies = typeof rawResponse.getHeader === 'function' ? rawResponse.getHeader('Set-Cookie') : undefined;
+        if (earlyCookies !== undefined && typeof reply.header === 'function') {
+          rawResponse.removeHeader('Set-Cookie');
+          reply.header('Set-Cookie', earlyCookies);
+        }
         const context = rawRequest[contextKey];
         if (context && context.cookies) {
           reply.secureCookie = function secureCookie(name, value, cookieOptions) {
@@ -975,6 +1042,11 @@ function fastifyAppsecPlugin(fastify, options, done) {
     else throw error;
   }
 }
+
+// Without this mark Fastify keeps the hooks and the JSON parser inside the plugin, and the routes of
+// the app get no protection at all.
+fastifyAppsecPlugin[Symbol.for('skip-override')] = true;
+fastifyAppsecPlugin[Symbol.for('fastify.display-name')] = 'node-appsec-middleware';
 
 function assignIfPossible(object, name, value) {
   if (!object || value === undefined) return;
